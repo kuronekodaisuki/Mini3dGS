@@ -1,0 +1,25 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36930.0 d17.14
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "CudaRuntime", "CudaRuntime.vcxproj", "{FBD92ADE-17A8-BA06-1DB7-DD9B7F4FB0D2}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{FBD92ADE-17A8-BA06-1DB7-DD9B7F4FB0D2}.Debug|x64.ActiveCfg = Debug|x64
+		{FBD92ADE-17A8-BA06-1DB7-DD9B7F4FB0D2}.Debug|x64.Build.0 = Debug|x64
+		{FBD92ADE-17A8-BA06-1DB7-DD9B7F4FB0D2}.Release|x64.ActiveCfg = Release|x64
+		{FBD92ADE-17A8-BA06-1DB7-DD9B7F4FB0D2}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {60FB30A4-C0A2-4998-9528-C8D241ACB54F}
+	EndGlobalSection
+EndGlobal
