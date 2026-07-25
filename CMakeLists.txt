@@ -22,6 +22,14 @@ target_include_directories(mini3dgs_train PRIVATE src)
 target_compile_options(mini3dgs_train PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>
 )
+# MSVC(日本語Windows等)は既定でソースをCP932として読むため、UTF-8を明示する。
+# ソースにはBOMも付与済みだが、二重の保険としてフラグも渡す。
+if(MSVC)
+  target_compile_options(mini3dgs_train PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+  )
+endif()
 
 # 勾配検証テスト (CUDA不要、CPUのみ)
 add_executable(test_gradients tests/test_gradients.cpp)

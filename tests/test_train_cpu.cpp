@@ -1,4 +1,4 @@
-// test_train_cpu.cpp — CPU参照実装によるエンドツーエンド学習テスト
+﻿// test_train_cpu.cpp — CPU参照実装によるエンドツーエンド学習テスト
 //
 // rasterizer.cu と同一の数式 (gs_math) ・同一のブレンディング/損失/Adam を
 // CPUで実行し、合成シーンに対して学習が収束することを検証する。

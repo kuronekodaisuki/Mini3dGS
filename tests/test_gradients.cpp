@@ -1,4 +1,4 @@
-// test_gradients.cpp — gs_math.h の解析的勾配を数値微分(中心差分)と照合する。
+﻿// test_gradients.cpp — gs_math.h の解析的勾配を数値微分(中心差分)と照合する。
 // ラスタライザのαブレンディング逆伝播アルゴリズムもCPUで再現して検証する。
 // build: g++ -O2 -std=c++17 -I../src test_gradients.cpp -o test_gradients
 #include "../src/gs_math.h"

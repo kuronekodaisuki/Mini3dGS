@@ -1,4 +1,4 @@
-// gs_math.h — 3D Gaussian Splatting の中核数学 (forward / backward)
+﻿// gs_math.h — 3D Gaussian Splatting の中核数学 (forward / backward)
 // CUDAカーネルとCPUテストの両方から使う。__CUDACC__ 時は device 関数化。
 #pragma once
 #include <cmath>

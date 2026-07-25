@@ -1,4 +1,4 @@
-// ppm.h — P6 (binary) PPMローダー。外部ライブラリ依存を避けるため自前実装。
+﻿// ppm.h — P6 (binary) PPMローダー。外部ライブラリ依存を避けるため自前実装。
 // 学習用画像は scripts/prepare.sh が ffmpeg でPPMに変換して用意する。
 #pragma once
 #include <cstdio>

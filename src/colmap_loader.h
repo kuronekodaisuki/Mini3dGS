@@ -1,4 +1,4 @@
-// colmap_loader.h — COLMAP sparse再構成 (バイナリ形式) の読み込み
+﻿// colmap_loader.h — COLMAP sparse再構成 (バイナリ形式) の読み込み
 // cameras.bin / images.bin / points3D.bin
 #pragma once
 #include "rasterizer.h"

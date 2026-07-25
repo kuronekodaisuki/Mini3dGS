@@ -1,4 +1,4 @@
-// rasterizer.h — CUDAトレーナーの公開API (CUDA型を含まない)
+﻿// rasterizer.h — CUDAトレーナーの公開API (CUDA型を含まない)
 #pragma once
 #include <cstdint>
 #include <vector>
@@ -34,6 +34,7 @@ struct TrainConfig {
   float lr_opacity      = 5e-2f;
   float lr_dc           = 2.5e-3f;
   float scene_extent    = 1.f;
+  float lambda_dssim    = 0.2f;      // [DSSIM] L = (1-λ)L1 + λ(1-SSIM)。0で無効
 };
 
 class GpuTrainer {
@@ -59,6 +60,14 @@ public:
 
   // 不透明度リセット: logit ≤ logit(0.01) にクランプ
   void clamp_opacity(float max_opacity);
+
+  // [PRUNE] 枝刈りスコア算出 (方針A)
+  //   score_reset() → 各学習視点で score_accumulate() → get_scores()
+  //   fisher=true : Fisher感度 Σ_view (dL/dopacity)^2 を fisher_acc に積算
+  //   fisher=false: significance 用に hits (塗った画素数) を積算
+  void score_reset();
+  void score_accumulate(const Camera& cam, const uint8_t* gt_rgb, bool fisher);
+  void get_scores(std::vector<float>& fisher_acc, std::vector<int>& hits);
 
   size_t num_gaussians() const { return n_; }
 

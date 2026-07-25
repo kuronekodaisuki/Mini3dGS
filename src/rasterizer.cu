@@ -1,4 +1,4 @@
-// rasterizer.cu — タイルベース微分可能ガウシアンラスタライザ + Adam
+﻿// rasterizer.cu — タイルベース微分可能ガウシアンラスタライザ + Adam
 // 3D Gaussian Splatting (Kerbl et al. 2023) のアルゴリズムを実装。
 // 勾配数式は gs_math.h に分離し、CPUテスト (tests/test_gradients.cpp) で
 // 数値微分と照合済み。
@@ -136,7 +136,8 @@ __global__ void render_forward_kernel(
     CamDev cam, const uint2* __restrict__ ranges, const uint32_t* __restrict__ point_list,
     const float2* __restrict__ means2d, const float4* __restrict__ conic_opa,
     const float4* __restrict__ rgba,
-    float* out_color /*3HW interleaved*/, float* final_T, uint32_t* n_contrib)
+    float* out_color /*3HW interleaved*/, float* final_T, uint32_t* n_contrib,
+    int* hits /*[PRUNE] nullable: significance用ヒット数*/)
 {
   const int tile_x = blockIdx.x, tile_y = blockIdx.y;
   const int px = tile_x * TILE + (threadIdx.x % TILE);
@@ -187,6 +188,7 @@ __global__ void render_forward_kernel(
       C[2] += rgb.z * alpha * T;
       T = testT;
       last_contributor = contributor;
+      if (hits) atomicAdd(&hits[s_id[j]], 1);   // [PRUNE] significance用
     }
     __syncthreads();
   }
@@ -205,7 +207,7 @@ __global__ void render_forward_kernel(
 // ============================================================
 __global__ void loss_grad_kernel(int W, int H,
     const float* __restrict__ out_color, const uint8_t* __restrict__ gt,
-    float* dL_dpix, float* loss_accum)
+    float* dL_dpix, float* loss_accum, float grad_scale /*[DSSIM] L1側 (1-λ)*/)
 {
   const int pix = blockIdx.x * blockDim.x + threadIdx.x;
   if (pix >= W * H) return;
@@ -213,10 +215,72 @@ __global__ void loss_grad_kernel(int W, int H,
   float local = 0.f;
   for (int c = 0; c < 3; c++) {
     const float diff = out_color[pix*3+c] - (float)gt[pix*3+c] / 255.f;
-    dL_dpix[pix*3+c] = (diff > 0.f ? 1.f : (diff < 0.f ? -1.f : 0.f)) * invN;
+    dL_dpix[pix*3+c] = grad_scale * (diff > 0.f ? 1.f : (diff < 0.f ? -1.f : 0.f)) * invN;
     local += fabsf(diff) * invN;
   }
   atomicAdd(loss_accum, local);
+}
+
+// ============================================================
+// [DSSIM] D-SSIM 損失勾配。11x11ガウス窓(分離可能)。
+//   CPU参照 tests/prune/test_ssim_cpu.cpp で数値微分と一致(L2相対誤差5.3e-6)を確認済み。
+// ============================================================
+__constant__ float g_ssim_w1d[11];   // 1Dガウス(sigma=1.5,総和1)。ホストで初期化
+
+__global__ void ssim_conv_h(const float* __restrict__ src, float* __restrict__ dst, int W, int H) {
+  const int x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
+  if (x>=W || y>=H) return;
+  float a=0.f;
+  #pragma unroll
+  for (int k=-5;k<=5;k++){ int xx=x+k; if(xx<0||xx>=W) continue; a+=g_ssim_w1d[k+5]*src[(size_t)y*W+xx]; }
+  dst[(size_t)y*W+x]=a;
+}
+__global__ void ssim_conv_v(const float* __restrict__ src, float* __restrict__ dst, int W, int H) {
+  const int x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
+  if (x>=W || y>=H) return;
+  float a=0.f;
+  #pragma unroll
+  for (int k=-5;k<=5;k++){ int yy=y+k; if(yy<0||yy>=H) continue; a+=g_ssim_w1d[k+5]*src[(size_t)yy*W+x]; }
+  dst[(size_t)y*W+x]=a;
+}
+// 1チャンネルを平面に取り出し x,y,x²,y²,xy を作る
+__global__ void ssim_extract(const float* __restrict__ img, const uint8_t* __restrict__ gt,
+                             int c, int WH, float* x, float* y, float* xx, float* yy, float* xy) {
+  const int i = blockIdx.x*blockDim.x+threadIdx.x; if (i>=WH) return;
+  const float xv=img[(size_t)i*3+c], yv=(float)gt[(size_t)i*3+c]/255.f;
+  x[i]=xv; y[i]=yv; xx[i]=xv*xv; yy[i]=yv*yv; xy[i]=xv*yv;
+}
+// μ群 → Gマップ5枚 (A1,A2,B1,B2 経由)
+__global__ void ssim_gmaps(const float* __restrict__ mx, const float* __restrict__ my,
+                           const float* __restrict__ mxx, const float* __restrict__ myy,
+                           const float* __restrict__ mxy, int WH,
+                           float* Gmu, float* Gvx, float* GvxMu, float* Gxy, float* GxyMu) {
+  const int i = blockIdx.x*blockDim.x+threadIdx.x; if (i>=WH) return;
+  const float C1=0.01f*0.01f, C2=0.03f*0.03f;
+  const float ux=mx[i], uy=my[i];
+  const float sx2=mxx[i]-ux*ux, sy2=myy[i]-uy*uy, sxy=mxy[i]-ux*uy;
+  const float A1=2*ux*uy+C1, A2=2*sxy+C2, B1=ux*ux+uy*uy+C1, B2=sx2+sy2+C2;
+  Gmu[i]  = 2.f*(uy*A2*B1 - ux*A1*A2)/(B1*B1*B2);
+  Gvx[i]  = -A1*A2/(B1*B2*B2);
+  Gxy[i]  = 2.f*A1/(B1*B2);
+  GvxMu[i]= Gvx[i]*ux;
+  GxyMu[i]= Gxy[i]*uy;
+}
+// T1..T5 と x,y から dL_dpix に λ寄与を加算
+__global__ void ssim_combine(const float* __restrict__ x, const float* __restrict__ y,
+                             const float* __restrict__ T1, const float* __restrict__ T2,
+                             const float* __restrict__ T3, const float* __restrict__ T4,
+                             const float* __restrict__ T5,
+                             int c, int WH, float invM, float lambda, float* dL_dpix) {
+  const int i = blockIdx.x*blockDim.x+threadIdx.x; if (i>=WH) return;
+  const float grad = -invM*( T1[i] + 2.f*x[i]*T2[i] - 2.f*T3[i] + y[i]*T4[i] - T5[i] );
+  dL_dpix[(size_t)i*3+c] += lambda*grad;
+}
+
+// [PRUNE] Fisher: この視点の dopa(=dL/dopacity) を二乗加算
+__global__ void fisher_accum_kernel(int n, const float* __restrict__ dopa, float* fisher_acc) {
+  const int i = blockIdx.x*blockDim.x+threadIdx.x;
+  if (i < n) fisher_acc[i] += dopa[i]*dopa[i];
 }
 
 // ============================================================
@@ -423,11 +487,15 @@ struct GpuTrainer::Impl {
   // densify統計
   float *grad_accum=0, *max_radii=0;
   int *denom=0;
+  // [PRUNE] スコアバッファ (ガウシアン毎)
+  float *fisher_acc=0; int *hits=0;
   // フレームバッファ等 (画像サイズで確保)
   int img_cap = 0;
   float *out_color=0, *final_T=0, *dL_dpix=0;
   uint32_t *n_contrib=0;
   uint8_t *gt_dev=0;
+  float *ssim_buf=0;   // [DSSIM] np*22 のスクラッチ (平面22枚)
+  bool ssim_win_ready=false;
   uint2 *tile_ranges=0; int tiles_cap = 0;
   // ガウシアン毎の中間バッファ
   float2 *means2d=0; float *depths=0; float4 *conic_opa=0, *rgba=0;
@@ -453,6 +521,7 @@ struct GpuTrainer::Impl {
     A((void**)&m_op, cap*4); A((void**)&v_op, cap*4);
     A((void**)&m_dc, cap*3*4); A((void**)&v_dc, cap*3*4);
     A((void**)&grad_accum, cap*4); A((void**)&max_radii, cap*4); A((void**)&denom, cap*4);
+    A((void**)&fisher_acc, cap*4); A((void**)&hits, cap*4);   // [PRUNE]
     A((void**)&means2d, cap*sizeof(float2)); A((void**)&depths, cap*4);
     A((void**)&conic_opa, cap*sizeof(float4)); A((void**)&rgba, cap*sizeof(float4));
     A((void**)&radii, cap*4); A((void**)&tiles_touched, cap*4); A((void**)&offsets, cap*4);
@@ -464,13 +533,14 @@ struct GpuTrainer::Impl {
     const int np = W * H;
     if (np <= img_cap) return;
     if (out_color) { cudaFree(out_color); cudaFree(final_T); cudaFree(dL_dpix);
-                     cudaFree(n_contrib); cudaFree(gt_dev); }
+                     cudaFree(n_contrib); cudaFree(gt_dev); if (ssim_buf) cudaFree(ssim_buf); }
     img_cap = np;
     CUDA_CHECK(cudaMalloc(&out_color, (size_t)np*3*4));
     CUDA_CHECK(cudaMalloc(&final_T, (size_t)np*4));
     CUDA_CHECK(cudaMalloc(&dL_dpix, (size_t)np*3*4));
     CUDA_CHECK(cudaMalloc(&n_contrib, (size_t)np*4));
     CUDA_CHECK(cudaMalloc(&gt_dev, (size_t)np*3));
+    CUDA_CHECK(cudaMalloc(&ssim_buf, (size_t)np*22*4));   // [DSSIM] 平面22枚
   }
   void ensure_tiles(int nt) {
     if (nt <= tiles_cap) return;
@@ -491,11 +561,13 @@ struct GpuTrainer::Impl {
     F(g_pos);F(g_ls);F(g_rot);F(g_op);F(g_dc);
     F(m_pos);F(v_pos);F(m_ls);F(v_ls);F(m_rot);F(v_rot);F(m_op);F(v_op);F(m_dc);F(v_dc);
     F(grad_accum);F(max_radii);F(denom);
+    F(fisher_acc);F(hits);   // [PRUNE]
     F(means2d);F(depths);F(conic_opa);F(rgba);F(radii);F(tiles_touched);F(offsets);
     F(dmean2d);F(dconic_buf);F(drgb_buf);F(dopa_buf);
     pos=ls=rot=op=dc=g_pos=g_ls=g_rot=g_op=g_dc=nullptr;
     m_pos=v_pos=m_ls=v_ls=m_rot=v_rot=m_op=v_op=m_dc=v_dc=nullptr;
     grad_accum=max_radii=nullptr; denom=nullptr;
+    fisher_acc=nullptr; hits=nullptr;   // [PRUNE]
     means2d=nullptr; depths=nullptr; conic_opa=rgba=nullptr;
     radii=nullptr; tiles_touched=offsets=nullptr;
     dmean2d=nullptr; dconic_buf=drgb_buf=nullptr; dopa_buf=nullptr;
@@ -524,6 +596,41 @@ struct GpuTrainer::Impl {
     const int GT = ((int)total + TB - 1) / TB;
     tile_ranges_kernel<<<GT, TB>>>((int)total, keys, tile_ranges);
     return total;
+  }
+
+  // [DSSIM] SSIM窓 (1Dガウス sigma=1.5) を一度だけ constant memory へ
+  void ensure_ssim_window() {
+    if (ssim_win_ready) return;
+    float w[11]; float s=0.f; const float sig=1.5f;
+    for (int i=0;i<11;i++){ float d=(float)(i-5); w[i]=expf(-d*d/(2*sig*sig)); s+=w[i]; }
+    for (int i=0;i<11;i++) w[i]/=s;
+    CUDA_CHECK(cudaMemcpyToSymbol(g_ssim_w1d, w, sizeof(w)));
+    ssim_win_ready=true;
+  }
+  // [DSSIM] dL_dpix に λ·(dDSSIM/dx) を加算 (out_color と gt_dev を使用)
+  void add_dssim_grad(int W, int H, float lambda) {
+    ensure_ssim_window();
+    const int WH=W*H;
+    float* P=ssim_buf;
+    float *sx=P+0*WH,*sy=P+1*WH,*sxx=P+2*WH,*syy=P+3*WH,*sxy=P+4*WH;
+    float *mx=P+5*WH,*my=P+6*WH,*mxx=P+7*WH,*myy=P+8*WH,*mxy=P+9*WH;
+    float *Gmu=P+10*WH,*Gvx=P+11*WH,*GvxMu=P+12*WH,*Gxy=P+13*WH,*GxyMu=P+14*WH;
+    float *T1=P+15*WH,*T2=P+16*WH,*T3=P+17*WH,*T4=P+18*WH,*T5=P+19*WH;
+    float *tmp=P+20*WH;
+    const int TB=256, blk=(WH+TB-1)/TB;
+    dim3 b2(16,16), g2((W+15)/16,(H+15)/16);
+    auto CONV=[&](const float* src, float* dst){
+      ssim_conv_h<<<g2,b2>>>(src,tmp,W,H);
+      ssim_conv_v<<<g2,b2>>>(tmp,dst,W,H);
+    };
+    const float invM = 1.f/(float)(W*H*3);
+    for (int c=0;c<3;c++){
+      ssim_extract<<<blk,TB>>>(out_color, gt_dev, c, WH, sx,sy,sxx,syy,sxy);
+      CONV(sx,mx); CONV(sy,my); CONV(sxx,mxx); CONV(syy,myy); CONV(sxy,mxy);
+      ssim_gmaps<<<blk,TB>>>(mx,my,mxx,myy,mxy, WH, Gmu,Gvx,GvxMu,Gxy,GxyMu);
+      CONV(Gmu,T1); CONV(Gvx,T2); CONV(GvxMu,T3); CONV(Gxy,T4); CONV(GxyMu,T5);
+      ssim_combine<<<blk,TB>>>(sx,sy,T1,T2,T3,T4,T5, c, WH, invM, lambda, dL_dpix);
+    }
   }
 };
 
@@ -598,12 +705,15 @@ float GpuTrainer::step(const Camera& cam, const uint8_t* gt_rgb, int iter,
 
   const dim3 tile_grid(cd.tiles_x, cd.tiles_y);
   render_forward_kernel<<<tile_grid, BLOCK>>>(cd, I.tile_ranges, I.vals,
-      I.means2d, I.conic_opa, I.rgba, I.out_color, I.final_T, I.n_contrib);
+      I.means2d, I.conic_opa, I.rgba, I.out_color, I.final_T, I.n_contrib, nullptr);
 
   CUDA_CHECK(cudaMemset(I.loss_dev, 0, 4));
   const int TB = 256;
+  const float l1_scale = 1.f - cfg.lambda_dssim;   // [DSSIM]
   loss_grad_kernel<<<(np + TB - 1)/TB, TB>>>(cam.width, cam.height,
-      I.out_color, I.gt_dev, I.dL_dpix, I.loss_dev);
+      I.out_color, I.gt_dev, I.dL_dpix, I.loss_dev, l1_scale);
+  if (cfg.lambda_dssim > 0.f)                        // [DSSIM] dL_dpix += λ·dDSSIM
+    I.add_dssim_grad(cam.width, cam.height, cfg.lambda_dssim);
 
   // 勾配バッファをゼロクリア
   const int N = (int)n_;
@@ -658,7 +768,7 @@ void GpuTrainer::render(const Camera& cam, std::vector<uint8_t>& out_rgb) {
   if (total == 0) return;
   const dim3 tile_grid(cd.tiles_x, cd.tiles_y);
   render_forward_kernel<<<tile_grid, BLOCK>>>(cd, I.tile_ranges, I.vals,
-      I.means2d, I.conic_opa, I.rgba, I.out_color, I.final_T, I.n_contrib);
+      I.means2d, I.conic_opa, I.rgba, I.out_color, I.final_T, I.n_contrib, nullptr);
   // u8変換 (gt_devを一時バッファに流用)
   const int TB = 256;
   to_u8_kernel<<<(np*3 + TB - 1)/TB, TB>>>(np*3, I.out_color, I.gt_dev);
@@ -684,4 +794,47 @@ void GpuTrainer::clamp_opacity(float max_opacity) {
   const float max_logit = logf(max_opacity / (1.f - max_opacity));
   const int TB = 256;
   clamp_opacity_kernel<<<((int)n_ + TB - 1)/TB, TB>>>((int)n_, impl_->op, max_logit);
+}
+
+// [PRUNE] ============ 枝刈りスコア (方針A) ============
+void GpuTrainer::score_reset() {
+  CUDA_CHECK(cudaMemset(impl_->fisher_acc, 0, n_*4));
+  CUDA_CHECK(cudaMemset(impl_->hits, 0, n_*4));
+}
+
+void GpuTrainer::score_accumulate(const Camera& cam, const uint8_t* gt_rgb, bool fisher) {
+  Impl& I = *impl_;
+  const CamDev cd = make_camdev(cam);
+  I.ensure_image(cam.width, cam.height);
+  const int np = cam.width * cam.height;
+  const int N = (int)n_;
+  const int TB = 256;
+  CUDA_CHECK(cudaMemcpy(I.gt_dev, gt_rgb, (size_t)np*3, cudaMemcpyHostToDevice));
+  const size_t total = I.forward_common(cd);
+  if (total == 0) return;
+  const dim3 tile_grid(cd.tiles_x, cd.tiles_y);
+  // significance: hits を積算 / Fisher: hits不要
+  render_forward_kernel<<<tile_grid, BLOCK>>>(cd, I.tile_ranges, I.vals,
+      I.means2d, I.conic_opa, I.rgba, I.out_color, I.final_T, I.n_contrib,
+      fisher ? nullptr : I.hits);
+  if (fisher) {
+    // L1基準 (D-SSIMなし) の dL/dopacity をこの視点分だけ求め、二乗加算
+    CUDA_CHECK(cudaMemset(I.loss_dev, 0, 4));
+    loss_grad_kernel<<<(np + TB - 1)/TB, TB>>>(cam.width, cam.height,
+        I.out_color, I.gt_dev, I.dL_dpix, I.loss_dev, 1.f);
+    CUDA_CHECK(cudaMemset(I.dmean2d, 0, (size_t)N*sizeof(float2)));
+    CUDA_CHECK(cudaMemset(I.dconic_buf, 0, (size_t)N*sizeof(float4)));
+    CUDA_CHECK(cudaMemset(I.drgb_buf, 0, (size_t)N*sizeof(float4)));
+    CUDA_CHECK(cudaMemset(I.dopa_buf, 0, (size_t)N*4));
+    render_backward_kernel<<<tile_grid, BLOCK>>>(cd, I.tile_ranges, I.vals,
+        I.means2d, I.conic_opa, I.rgba, I.final_T, I.n_contrib, I.dL_dpix,
+        I.dmean2d, I.dconic_buf, I.dopa_buf, I.drgb_buf);
+    fisher_accum_kernel<<<(N + TB - 1)/TB, TB>>>(N, I.dopa_buf, I.fisher_acc);
+  }
+}
+
+void GpuTrainer::get_scores(std::vector<float>& fisher_acc, std::vector<int>& hits) {
+  fisher_acc.resize(n_); hits.resize(n_);
+  CUDA_CHECK(cudaMemcpy(fisher_acc.data(), impl_->fisher_acc, n_*4, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(hits.data(), impl_->hits, n_*4, cudaMemcpyDeviceToHost));
 }

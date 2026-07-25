@@ -1,4 +1,4 @@
-// main.cpp — mini3dgs トレーナー
+﻿// main.cpp — mini3dgs トレーナー
 // COLMAP sparse再構成 + 画像群 → 3D Gaussian Splatting (.ply)
 //
 // usage:
@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -28,6 +29,10 @@ struct Args {
   size_t max_gaussians = 2000000;
   int dump_renders = 0;     // >0 なら kイテレーション毎にPPMを書き出し
   unsigned seed = 0;
+  float lambda_dssim = 0.2f;      // [DSSIM] 0で無効
+  float prune_keep = 0.f;         // [PRUNE] 0で無効。0<r<1 で残す割合
+  std::string prune_score = "significance";  // [PRUNE] "significance" | "fisher"
+  int prune_at = 0;               // [PRUNE] 0=自動(densify終了時)。>0でそのiterに実行
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -46,6 +51,10 @@ static Args parse_args(int argc, char** argv) {
     else if (k == "--max_gaussians") a.max_gaussians = (size_t)atoll(need(i));
     else if (k == "--dump_renders") a.dump_renders = atoi(need(i));
     else if (k == "--seed") a.seed = (unsigned)atoi(need(i));
+    else if (k == "--lambda_dssim") a.lambda_dssim = (float)atof(need(i));   // [DSSIM]
+    else if (k == "--prune_keep") a.prune_keep = (float)atof(need(i));       // [PRUNE]
+    else if (k == "--prune_score") a.prune_score = need(i);                  // [PRUNE]
+    else if (k == "--prune_at") a.prune_at = atoi(need(i));                  // [PRUNE]
     else { fprintf(stderr, "未知の引数: %s\n", k.c_str()); exit(1); }
   }
   if (a.images.empty() || a.sparse.empty()) {
@@ -267,6 +276,68 @@ static void densify_and_prune(GpuTrainer& trainer, HostModel& m, std::mt19937& r
 }
 
 // ----------------------------------------------------------------
+// [PRUNE] 方針A: 感度スコアで一括枝刈り (生存側のAdam状態は保持)
+//   fisher       : opacity^2 · Σ_view (dL/dopacity)^2   (OBD流の削除コスト推定)
+//   significance : opacity   · Σ_view hits · vol^(1/3)  (LightGaussian流)
+// ----------------------------------------------------------------
+static void prune_by_score(GpuTrainer& trainer, HostModel& m,
+                           const std::vector<Camera>& cams,
+                           const std::vector<ppm::Image>& images,
+                           float keep_ratio, bool use_fisher) {
+  trainer.score_reset();
+  for (size_t v = 0; v < cams.size(); v++)
+    trainer.score_accumulate(cams[v], images[v].rgb.data(), use_fisher);
+  std::vector<float> fisher; std::vector<int> hits;
+  trainer.get_scores(fisher, hits);
+
+  trainer.download(m);
+  const size_t N = m.n;
+  const int keep = std::max(1, (int)std::lround((double)N * keep_ratio));
+
+  std::vector<float> score(N);
+  for (size_t i = 0; i < N; i++) {
+    const float opa = 1.f / (1.f + std::exp(-m.opacity[i]));
+    if (use_fisher) {
+      score[i] = opa * opa * fisher[i];
+    } else {
+      const float vol = std::exp(m.log_scale[i*3]) * std::exp(m.log_scale[i*3+1])
+                      * std::exp(m.log_scale[i*3+2]);
+      score[i] = opa * (float)hits[i] * std::cbrt(std::max(vol, 1e-12f));
+    }
+  }
+
+  std::vector<int> idx(N); std::iota(idx.begin(), idx.end(), 0);
+  std::partial_sort(idx.begin(), idx.begin()+keep, idx.end(),
+                    [&](int a, int b){ return score[a] > score[b]; });
+  idx.resize(keep);
+  std::sort(idx.begin(), idx.end());
+
+  HostModel out; out.resize(0);
+  auto keep_one = [&](size_t i){
+    for (int c=0;c<3;c++){
+      out.pos.push_back(m.pos[i*3+c]); out.log_scale.push_back(m.log_scale[i*3+c]);
+      out.f_dc.push_back(m.f_dc[i*3+c]);
+      out.m_pos.push_back(m.m_pos[i*3+c]); out.v_pos.push_back(m.v_pos[i*3+c]);
+      out.m_ls.push_back(m.m_ls[i*3+c]);   out.v_ls.push_back(m.v_ls[i*3+c]);
+      out.m_dc.push_back(m.m_dc[i*3+c]);   out.v_dc.push_back(m.v_dc[i*3+c]);
+    }
+    for (int c=0;c<4;c++){
+      out.rot.push_back(m.rot[i*4+c]);
+      out.m_rot.push_back(m.m_rot[i*4+c]); out.v_rot.push_back(m.v_rot[i*4+c]);
+    }
+    out.opacity.push_back(m.opacity[i]);
+    out.m_op.push_back(m.m_op[i]); out.v_op.push_back(m.v_op[i]);
+    out.n++;
+  };
+  for (int j : idx) keep_one((size_t)j);
+
+  printf("  prune(%s): %zu → %zu (keep %.0f%%)\n",
+         use_fisher ? "fisher" : "significance", N, out.n, keep_ratio*100.f);
+  m = std::move(out);
+  trainer.upload(m);
+}
+
+// ----------------------------------------------------------------
 // 3DGS標準PLY保存 (ビューワー互換)
 // ----------------------------------------------------------------
 static void save_ply(const std::string& path, const HostModel& m) {
@@ -352,7 +423,9 @@ int main(int argc, char** argv) {
   TrainConfig cfg;
   cfg.iterations = args.iters;
   cfg.scene_extent = compute_scene_extent(cams);
-  printf("scene_extent = %.3f, 初期ガウシアン %zu\n", cfg.scene_extent, model.n);
+  cfg.lambda_dssim = args.lambda_dssim;   // [DSSIM]
+  printf("scene_extent = %.3f, 初期ガウシアン %zu, λ_dssim=%.2f\n",
+         cfg.scene_extent, model.n, cfg.lambda_dssim);
 
   GpuTrainer trainer;
   trainer.upload(model);
@@ -369,6 +442,10 @@ int main(int argc, char** argv) {
   const int densify_interval = 100;
   const int opacity_reset_interval = 3000;
   const float grad_threshold = 0.0002f;
+  // [PRUNE] 実行iter (0=自動: densify終了直後)。以降が fine-tune 期間になる
+  const int prune_at = (args.prune_at > 0) ? args.prune_at : densify_until;
+  const bool prune_use_fisher = (args.prune_score == "fisher");
+  bool pruned_done = false;
 
   double loss_ema = -1;
   const auto t0 = std::chrono::steady_clock::now();
@@ -392,6 +469,11 @@ int main(int argc, char** argv) {
     if (iter > 0 && iter % opacity_reset_interval == 0 && iter < densify_until) {
       printf("  opacity reset (iter %d)\n", iter);
       trainer.clamp_opacity(0.01f);
+    }
+    // [PRUNE] 一括枝刈り (1回のみ)。以降の iters が fine-tune になる
+    if (!pruned_done && args.prune_keep > 0.f && args.prune_keep < 1.f && iter == prune_at) {
+      prune_by_score(trainer, model, cams, images, args.prune_keep, prune_use_fisher);
+      pruned_done = true;
     }
     if ((iter + 1) % 200 == 0) {
       const auto t1 = std::chrono::steady_clock::now();
